@@ -85,6 +85,48 @@ void DiagnosticsMonitor::diagnosticsCallback(
     source_names_.erase(source);
     RCLCPP_ERROR(node_->get_logger(), "Ambiguous diagnostic source identity: %s", source.c_str());
   }
+  std::set<std::string> healthy;
+  for (const auto & entry : statuses_) {
+    if (entry.second.status.level >= diagnostic_msgs::msg::DiagnosticStatus::ERROR) {continue;}
+    healthy.insert(entry.first);
+  }
+  for (const auto & alias : source_names_) {
+    if (healthy.count(alias.second)) {healthy.insert(alias.first);}
+  }
+  for (const auto & source : healthy) {
+    if (!healthy_sources_.count(source)) {++recoveries_[source];}
+  }
+  healthy_sources_ = std::move(healthy);
+  std::map<std::string, unsigned char> levels;
+  for (const auto & entry : statuses_) {
+    if (!ambiguous_names_.count(entry.first)) {levels[entry.first] = entry.second.status.level;}
+  }
+  for (const auto & alias : source_names_) {
+    const auto entry = statuses_.find(alias.second);
+    if (entry != statuses_.end()) {levels[alias.first] = entry->second.status.level;}
+  }
+  for (const auto & old : last_levels_) {
+    if (!levels.count(old.first)) {levels[old.first] = diagnostic_msgs::msg::DiagnosticStatus::STALE;}
+  }
+  for (const auto & entry : levels) {
+    const auto old = last_levels_.find(entry.first);
+    if (old == last_levels_.end() || old->second != entry.second) {++state_versions_[entry.first];}
+  }
+  last_levels_ = std::move(levels);
+}
+
+uint64_t DiagnosticsMonitor::stateVersion(const std::string & name) const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto entry = state_versions_.find(resolveName(name));
+  return entry == state_versions_.end() ? 0 : entry->second;
+}
+
+uint64_t DiagnosticsMonitor::recoveryCount(const std::string & name) const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto it = recoveries_.find(resolveName(name));
+  return it == recoveries_.end() ? 0 : it->second;
 }
 
 bool DiagnosticsMonitor::hasStatus(const std::string & name) const

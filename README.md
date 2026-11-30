@@ -67,7 +67,7 @@ Area recovery refuses missing or STALE entries.
 
 The list of mandatory diagnostics, startup grace period and mission action on
 missing mandatory data are not configured yet. The existing missing-data
-semantics remain: error predicates do not treat a missing entry as an error;
+semantics remain: absent diagnostics use the STALE case; legacy error predicates include them when stale_is_error is enabled;
 `DiagnosticsUnavailableFor` does treat it as unavailable. These policy decisions
 must be agreed before claiming that absent diagnostics prevent mission execution.
 
@@ -92,3 +92,20 @@ the diagnostic later clears. The runner must explicitly resolve it. After a
 successful resume, the same uninterrupted ERROR is suppressed until the
 producer reports a non-error status. An abort remains latched while ERROR
 persists.
+
+### BlueBoat: parada básica
+
+`blueboat_safety_branch.xml` prioriza batería, IMU, frecuencia de navegación,
+odometría y puntos efectivos de FastLIO, y límite de área. Cada diagnóstico tiene casos ERROR y STALE (incluido no recibir
+su entrada), que desactivan los controladores conmutables una vez por episodio.
+No envía fuerzas de recuperación ni acciones de salida a superficie. Los avisos
+de batería y área solo se registran.
+
+Los interlocks internos bloquean las activaciones de todos los controladores
+mientras dure el fallo; requieren un diagnóstico OK para liberarse. La recuperación
+no activa controladores automáticamente. El mando de BlueBoat usa el servicio del
+arbitrador en simulación y en real para respetar esos bloqueos. Las llamadas
+directas al controller_manager no pasan por esta protección.
+
+El perfil de BlueBoat activa `bt.safety` y deja `bt.mission` desactivado. El runner
+conserva la espera mínima de 10 segundos y las comprobaciones de preparación.

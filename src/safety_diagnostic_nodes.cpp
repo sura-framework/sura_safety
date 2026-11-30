@@ -143,7 +143,8 @@ BT::PortsList diagnosticPorts()
 {
   return {
     BT::InputPort<std::string>("diagnostic", "Source identity, relative to the robot or absolute."),
-    BT::InputPort<bool>("stale_is_error", false, "Treat a STALE diagnostic as an error.")
+    BT::InputPort<bool>("stale_is_error", false, "Treat a STALE diagnostic as an error."),
+    BT::InputPort<std::string>("expected_state", "", "Exact state: ERROR or STALE (including absent diagnostics); empty uses the legacy policy.")
   };
 }
 
@@ -162,6 +163,23 @@ bool statusIsError(
 {
   return status.level == diagnostic_msgs::msg::DiagnosticStatus::ERROR ||
     (stale_is_error && status.level == diagnostic_msgs::msg::DiagnosticStatus::STALE);
+}
+
+bool matchesErrorCase(
+  const BT::TreeNode & node,
+  const std::optional<diagnostic_msgs::msg::DiagnosticStatus> & status)
+{
+  const auto configured_state = node.getInput<std::string>("expected_state");
+  const auto expected = configured_state ? configured_state.value() : std::string{};
+  if (expected == "ERROR") {
+    return status && status->level == diagnostic_msgs::msg::DiagnosticStatus::ERROR;
+  }
+  if (expected == "STALE") {
+    return !status || status->level == diagnostic_msgs::msg::DiagnosticStatus::STALE;
+  }
+  if (!expected.empty()) {throw BT::RuntimeError("Unknown expected_state: ", expected);}
+  const bool stale_is_error = node.getInput<bool>("stale_is_error").value();
+  return status ? statusIsError(*status, stale_is_error) : stale_is_error;
 }
 
 bool isSensorUnavailable(
@@ -247,7 +265,7 @@ BT::NodeStatus SafetyError::tick()
   const auto ros_node = getRosNode(config());
   const auto diagnostic_name = requiredDiagnostic(*this);
   const auto status = monitor->getStatus(diagnostic_name);
-  const bool safety_error = status && statusIsError(*status, getInput<bool>("stale_is_error").value());
+  const bool safety_error = matchesErrorCase(*this, status);
 
   if (safety_error)
   {
@@ -282,7 +300,14 @@ SafetyCriticalError::SafetyCriticalError(
 
 BT::PortsList SafetyCriticalError::providedPorts()
 {
-  return diagnosticPorts();
+  auto ports = diagnosticPorts();
+  ports.insert(BT::InputPort<bool>(
+    "track_incident", false,
+    "Advance the diagnostic incident generation when an error starts."));
+  ports.insert(BT::InputPort<bool>(
+    "latch_until_reset", false,
+    "Keep a critical fault active until it is explicitly reset."));
+  return ports;
 }
 
 const char * SafetyCriticalError::main_description()
@@ -296,32 +321,67 @@ BT::NodeStatus SafetyCriticalError::tick()
   const auto ros_node = getRosNode(config());
   const auto diagnostic_name = requiredDiagnostic(*this);
   const auto status = monitor->getStatus(diagnostic_name);
-  const bool safety_error = status && statusIsError(*status, getInput<bool>("stale_is_error").value());
+  const bool safety_error = matchesErrorCase(*this, status);
   std::shared_ptr<CriticalSafetyState> critical_state;
   config().blackboard->get("critical_safety_state", critical_state);
+  const bool latch_until_reset = getInput<bool>("latch_until_reset").value();
+  const std::string source = monitor->resolveName(diagnostic_name);
+  if (latch_until_reset && !critical_state) {
+    throw BT::RuntimeError("CriticalSafetyState is required to latch ", diagnostic_name);
+  }
+  const bool already_latched = latch_until_reset && critical_state->isLatched(source);
+  bool new_incident = false;
 
   if (safety_error)
   {
     if (critical_state)
     {
-      const bool stale = status->level == diagnostic_msgs::msg::DiagnosticStatus::STALE;
+      const bool stale = !status || status->level == diagnostic_msgs::msg::DiagnosticStatus::STALE;
       std::string reason = "Diagnostic " + diagnostic_name +
         (stale ? " has stopped updating." : " reports an error.");
-      const auto detail = trim(status->message);
+      const auto detail = status ? trim(status->message) : "Diagnostic is missing";
       if (!detail.empty() && detail != "OK") {reason += " Details: " + detail;}
-      critical_state->set(diagnostic_name, reason);
+      if (latch_until_reset) {
+        new_incident = critical_state->latch(source, reason);
+      } else {
+        critical_state->set(diagnostic_name, reason);
+      }
     }
-    config().blackboard->set("mission_control", std::string{"abort"});
-    config().blackboard->set("mission_state", std::string{"aborted"});
+  }
 
-    const auto value_summary =
-      safetyValueSummary(*monitor, diagnostic_name);
+  if (getInput<bool>("track_incident").value()) {
+    const auto recovery_count = monitor->recoveryCount(diagnostic_name);
+    if (recovery_count != last_recovery_count_) {
+      incident_active_ = false;
+      last_recovery_count_ = recovery_count;
+    }
+    const std::string key = "safety_incident_generation:" + source;
+    if ((latch_until_reset && new_incident) ||
+      (!latch_until_reset && safety_error && !incident_active_))
+    {
+      uint64_t generation = 0;
+      config().blackboard->get(key, generation);
+      config().blackboard->set(key, generation + 1);
+    } else if (already_latched) {
+      uint64_t generation = 0;
+      if (!config().blackboard->get(key, generation)) {
+        config().blackboard->set(key, uint64_t{1});
+      }
+    }
+    if (!latch_until_reset) {incident_active_ = safety_error;}
+  }
 
-    RCLCPP_ERROR(
-      ros_node->get_logger(),
-      "[sura_safety] Safety CRITICAL ERROR/STALE. diagnostic=%s %s",
-      diagnostic_name.c_str(),
-      value_summary.c_str());
+  if (safety_error || already_latched)
+  {
+    config().blackboard->set("mission_control", std::string{"failed"});
+
+    if (safety_error) {
+      const auto value_summary = safetyValueSummary(*monitor, diagnostic_name);
+      RCLCPP_ERROR(
+        ros_node->get_logger(),
+        "[sura_safety] Safety CRITICAL ERROR/STALE. diagnostic=%s %s",
+        diagnostic_name.c_str(), value_summary.c_str());
+    }
 
     return BT::NodeStatus::SUCCESS;
   }
@@ -330,7 +390,6 @@ BT::NodeStatus SafetyCriticalError::tick()
 
   return BT::NodeStatus::FAILURE;
 }
-
 
 // =======================================================
 // SafetyErrorAsk
@@ -359,7 +418,7 @@ BT::NodeStatus SafetyErrorAsk::tick()
   const auto source = monitor->resolveName(diagnostic_name);
   const auto state = config().blackboard->get<std::shared_ptr<SafetyAskState>>("safety_ask_state");
   const auto status = monitor->getStatus(diagnostic_name);
-  if (!status || !statusIsError(*status, getInput<bool>("stale_is_error").value()))
+  if (!matchesErrorCase(*this, status))
   {
     state->rearm(source);
     return BT::NodeStatus::FAILURE;
@@ -367,12 +426,11 @@ BT::NodeStatus SafetyErrorAsk::tick()
 
   if (state->blocked_sources.count(source) != 0)
   {
-    config().blackboard->set("mission_control", std::string{"abort"});
-    config().blackboard->set("mission_state", std::string{"aborted"});
+    config().blackboard->set("mission_control", std::string{"failed"});
     return BT::NodeStatus::SUCCESS;
   }
-  std::string detail = status->message;
-  for (const auto & value : status->values) {
+  std::string detail = status ? status->message : "Diagnostic is missing";
+  for (const auto & value : status ? status->values : std::vector<diagnostic_msgs::msg::KeyValue>{}) {
     detail += " " + value.key + "=" + value.value;
   }
   if (state->activate(source, detail))
@@ -381,7 +439,6 @@ BT::NodeStatus SafetyErrorAsk::tick()
       getRosNode(config())->get_logger(),
       "[sura_safety] Safety decision required. diagnostic=%s %s",
       diagnostic_name.c_str(), detail.c_str());
-    config().blackboard->set("mission_state", std::string{"awaiting_decision"});
   }
   if (state->active_source == source)
   {
@@ -440,7 +497,10 @@ BT::PortsList DiagnosticsUnavailableFor::providedPorts()
       "Comma-separated source identities that must all be unavailable."),
     BT::InputPort<double>(
       "seconds",
-      "Minimum duration that the diagnostics must remain unavailable, in seconds.")
+      "Minimum duration that the diagnostics must remain unavailable, in seconds."),
+    BT::InputPort<bool>(
+      "track_incident", false,
+      "Advance the incident generation when the unavailable condition starts.")
   };
 }
 
@@ -473,6 +533,14 @@ BT::NodeStatus DiagnosticsUnavailableFor::tick()
       "[sura_safety] DiagnosticsUnavailableFor received empty diagnostics input");
     condition_active_ = false;
     return BT::NodeStatus::FAILURE;
+  }
+
+  uint64_t recovery_count = 0;
+  for (const auto & diagnostic : diagnostics) {recovery_count += monitor->recoveryCount(diagnostic);}
+  if (recovery_count != last_recovery_count_) {
+    condition_active_ = false;
+    reported_ = false;
+    last_recovery_count_ = recovery_count;
   }
 
   bool all_unavailable = true;
@@ -518,6 +586,13 @@ BT::NodeStatus DiagnosticsUnavailableFor::tick()
 
   if (!reported_)
   {
+    if (getInput<bool>("track_incident").value()) {
+      const std::string key = "safety_incident_generation:" +
+        monitor->resolveName(diagnostics_text.value());
+      uint64_t generation = 0;
+      config().blackboard->get(key, generation);
+      config().blackboard->set(key, generation + 1);
+    }
     RCLCPP_ERROR(
       ros_node->get_logger(),
       "[sura_safety] Safety ERROR. sensors unavailable for %.3fs: %s",
@@ -547,7 +622,7 @@ BT::PortsList SafetyOk::providedPorts()
 
 const char * SafetyOk::main_description()
 {
-  return "Reports that the safety branch is currently clear.";
+  return "Returns SUCCESS without checking diagnostics.";
 }
 
 BT::NodeStatus SafetyOk::tick()
@@ -572,7 +647,9 @@ BT::PortsList UpdateMissionControlFromSafety::providedPorts()
   return {
     BT::InputPort<std::string>("critical_diagnostics", "", "Comma-separated diagnostics whose ERROR aborts the mission."),
     BT::InputPort<std::string>("recoverable_diagnostics", "", "Comma-separated diagnostics whose ERROR pauses the mission."),
-    BT::InputPort<std::string>("stale_error_diagnostics", "", "Diagnostics whose STALE also counts as ERROR.")
+    BT::InputPort<std::string>("stale_error_diagnostics", "", "Diagnostics whose STALE also counts as ERROR."),
+    BT::InputPort<std::string>("critical_cases", "", "Exact diagnostic|ERROR or diagnostic|STALE cases that abort."),
+    BT::InputPort<std::string>("recoverable_cases", "", "Exact diagnostic|ERROR or diagnostic|STALE cases that pause.")
   };
 }
 
@@ -584,46 +661,94 @@ const char * UpdateMissionControlFromSafety::main_description()
 BT::NodeStatus UpdateMissionControlFromSafety::tick()
 {
   const auto monitor = getMonitor(config());
-
-  const auto stale_errors = splitCommaList(getInput<std::string>("stale_error_diagnostics").value());
+  const auto text_input = [&](const std::string & port) {
+    const auto value = getInput<std::string>(port);
+    return value ? value.value() : std::string{};
+  };
+  const auto stale_errors = splitCommaList(text_input("stale_error_diagnostics"));
   const auto has_error = [&](const std::string & identity) {
     const auto status = monitor->getStatus(identity);
     const bool stale_is_error = std::find(stale_errors.begin(), stale_errors.end(), identity) !=
       stale_errors.end();
-    return status && statusIsError(*status, stale_is_error);
+    return status ? statusIsError(*status, stale_is_error) : stale_is_error;
   };
-  for (const auto & identity : splitCommaList(getInput<std::string>("critical_diagnostics").value()))
+  const auto any_exact_case = [&](const std::string & port) {
+    const auto input = getInput<std::string>(port);
+    for (const auto & rule : splitCommaList(input ? input.value() : std::string{})) {
+      const auto separator = rule.rfind('|');
+      if (separator == std::string::npos) {throw BT::RuntimeError("Invalid safety case: ", rule);}
+      const auto status = monitor->getStatus(rule.substr(0, separator));
+      const auto state = rule.substr(separator + 1);
+      if (state == "ERROR") {
+        if (status && status->level == diagnostic_msgs::msg::DiagnosticStatus::ERROR) {return true;}
+      } else if (state == "STALE") {
+        if (!status || status->level == diagnostic_msgs::msg::DiagnosticStatus::STALE) {return true;}
+      } else {throw BT::RuntimeError("Invalid safety case state: ", state);}
+    }
+    return false;
+  };
+  if (any_exact_case("critical_cases")) {
+    config().blackboard->set("mission_control", std::string{"failed"});
+    return BT::NodeStatus::SUCCESS;
+  }
+  for (const auto & identity : splitCommaList(text_input("critical_diagnostics")))
   {
     if (has_error(identity))
     {
-      config().blackboard->set("mission_control", std::string{"abort"});
-      config().blackboard->set("mission_state", std::string{"aborted"});
+      config().blackboard->set("mission_control", std::string{"failed"});
       return BT::NodeStatus::SUCCESS;
     }
+  }
+  const auto critical_state =
+    config().blackboard->get<std::shared_ptr<CriticalSafetyState>>("critical_safety_state");
+  if (critical_state && critical_state->hasLatched()) {
+    config().blackboard->set("mission_control", std::string{"failed"});
+    return BT::NodeStatus::SUCCESS;
   }
   const auto ask_state = config().blackboard->get<std::shared_ptr<SafetyAskState>>("safety_ask_state");
   if (!ask_state->blocked_sources.empty())
   {
-    config().blackboard->set("mission_control", std::string{"abort"});
-    config().blackboard->set("mission_state", std::string{"aborted"});
+    config().blackboard->set("mission_control", std::string{"failed"});
     return BT::NodeStatus::SUCCESS;
   }
   if (ask_state->pending())
   {
+    config().blackboard->set("safety_pause_active", false);
+    safety_paused_ = false;
     config().blackboard->set("mission_control", std::string{"ask"});
     return BT::NodeStatus::SUCCESS;
   }
 
-  for (const auto & identity : splitCommaList(getInput<std::string>("recoverable_diagnostics").value()))
+  if (any_exact_case("recoverable_cases")) {
+    config().blackboard->set("safety_pause_active", true);
+    safety_paused_ = true;
+    config().blackboard->set("mission_control", std::string{"pause"});
+    return BT::NodeStatus::SUCCESS;
+  }
+  for (const auto & identity : splitCommaList(text_input("recoverable_diagnostics")))
   {
     if (has_error(identity))
     {
+      config().blackboard->set("safety_pause_active", true);
+      safety_paused_ = true;
       config().blackboard->set("mission_control", std::string{"pause"});
       return BT::NodeStatus::SUCCESS;
     }
   }
 
-  config().blackboard->set("mission_control", std::string{"run"});
+  std::string current;
+  config().blackboard->get("mission_control", current);
+  config().blackboard->set("safety_pause_active", false);
+  bool fleet_safety_branch = false;
+  config().blackboard->get("fleet_safety_branch", fleet_safety_branch);
+  if (fleet_safety_branch) {
+    config().blackboard->set("mission_control", std::string{"running"});
+  } else if (safety_paused_ && current == "pause") {
+    config().blackboard->set("mission_control", std::string{"running"});
+  } else if (current.empty()) {
+    config().blackboard->set("mission_control", std::string{"idle"});
+  }
+  safety_paused_ = false;
   return BT::NodeStatus::SUCCESS;
 }
 

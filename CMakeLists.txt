@@ -11,6 +11,7 @@ find_package(diagnostic_msgs REQUIRED)
 find_package(behaviortree_cpp_v3 REQUIRED)
 
 add_library(${PROJECT_NAME} SHARED
+  src/critical_safety_state.cpp
   src/diagnostics_monitor.cpp
   src/safety_diagnostic_nodes.cpp
   src/safety_blackboard.cpp

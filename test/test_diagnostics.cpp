@@ -1,5 +1,7 @@
 #include <chrono>
+#include <filesystem>
 #include <thread>
+#include <unistd.h>
 
 #include "gtest/gtest.h"
 #include "sura_safety/diagnostics_monitor.hpp"
@@ -113,7 +115,7 @@ TEST_F(DiagnosticsTest, ConditionsUseExplicitIdentityAndStalePolicy)
   auto critical = tree("<SafetyCriticalError diagnostic=\"Sensors/IMU\" stale_is_error=\"true\"/>");
   publish({leaf("/robot_a/Sensors/IMU", DiagnosticStatus::STALE)});
   EXPECT_EQ(critical.tickRoot(), BT::NodeStatus::SUCCESS);
-  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "abort");
+  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "failed");
 }
 
 TEST_F(DiagnosticsTest, CriticalNavigationFailureHasAnExplanation)
@@ -125,7 +127,7 @@ TEST_F(DiagnosticsTest, CriticalNavigationFailureHasAnExplanation)
   const auto incident = critical_state->first();
   ASSERT_TRUE(incident.has_value());
   EXPECT_EQ(incident->first, "Navigation/Frequency");
-  EXPECT_NE(incident->second.find("Navigation/Frequency ha dejado de actualizarse"),
+  EXPECT_NE(incident->second.find("Navigation/Frequency has stopped updating"),
     std::string::npos);
 
   publish({leaf("/robot_a/Navigation/Frequency", DiagnosticStatus::OK)});
@@ -137,7 +139,87 @@ TEST_F(DiagnosticsTest, CriticalNavigationFailureHasAnExplanation)
   EXPECT_EQ(imu.tickRoot(), BT::NodeStatus::SUCCESS);
   const auto second_incident = critical_state->first();
   ASSERT_TRUE(second_incident.has_value());
-  EXPECT_NE(second_incident->second.find("Sensors/IMU indica un error"), std::string::npos);
+  EXPECT_NE(second_incident->second.find("Sensors/IMU reports an error"), std::string::npos);
+}
+
+TEST_F(DiagnosticsTest, BatteryFaultStaysLatchedUntilManualReset)
+{
+  auto critical = tree(
+    "<SafetyCriticalError diagnostic=\"Sensors/Battery\" stale_is_error=\"true\" "
+    "track_incident=\"true\" latch_until_reset=\"true\"/>");
+  const std::string key = "safety_incident_generation:/robot_a/Sensors/Battery";
+  const std::string source = "/robot_a/Sensors/Battery";
+
+  publish({leaf("/robot_a/Sensors/Battery", DiagnosticStatus::ERROR)});
+  EXPECT_EQ(critical.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(blackboard->get<uint64_t>(key), 1u);
+  EXPECT_EQ(critical.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(blackboard->get<uint64_t>(key), 1u);
+  EXPECT_TRUE(critical_state->isLatched(source));
+
+  publish({});
+  EXPECT_EQ(critical.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_TRUE(critical_state->isLatched(source));
+  publish({leaf("/robot_a/Sensors/Battery", DiagnosticStatus::ERROR)});
+  EXPECT_EQ(critical.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(blackboard->get<uint64_t>(key), 1u);
+
+  publish({leaf("/robot_a/Sensors/Battery", DiagnosticStatus::OK)});
+  EXPECT_EQ(critical.tickRoot(), BT::NodeStatus::SUCCESS);
+  auto policy = tree(
+    "<UpdateMissionControlFromSafety critical_diagnostics=\"Sensors/Battery\" "
+    "recoverable_diagnostics=\"Navigation/AreaLimit\" "
+    "stale_error_diagnostics=\"Sensors/Battery\"/>");
+  EXPECT_EQ(policy.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "failed");
+  EXPECT_TRUE(critical_state->reset(source));
+  EXPECT_EQ(critical.tickRoot(), BT::NodeStatus::FAILURE);
+  publish({leaf("/robot_a/Sensors/Battery", DiagnosticStatus::STALE)});
+  EXPECT_EQ(critical.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(blackboard->get<uint64_t>(key), 2u);
+}
+
+TEST_F(DiagnosticsTest, CriticalIncidentStartsAgainAfterRecovery)
+{
+  auto critical = tree(
+    "<SafetyCriticalError diagnostic=\"Sensors/IMU\" track_incident=\"true\"/>");
+  const std::string key = "safety_incident_generation:/robot_a/Sensors/IMU";
+  publish({leaf("/robot_a/Sensors/IMU", DiagnosticStatus::ERROR)});
+  EXPECT_EQ(critical.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(critical.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(blackboard->get<uint64_t>(key), 1u);
+  publish({leaf("/robot_a/Sensors/IMU", DiagnosticStatus::OK)});
+  EXPECT_EQ(critical.tickRoot(), BT::NodeStatus::FAILURE);
+  publish({leaf("/robot_a/Sensors/IMU", DiagnosticStatus::ERROR)});
+  EXPECT_EQ(critical.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(blackboard->get<uint64_t>(key), 2u);
+}
+
+TEST_F(DiagnosticsTest, BatteryFaultSurvivesRunnerRestart)
+{
+  const std::string source = "/robot_a/Sensors/Battery";
+  const auto directory = std::filesystem::temp_directory_path() /
+    ("sura_safety_test_" + std::to_string(getpid()) + "_" +
+    std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  critical_state->configurePersistence(directory, {source});
+  EXPECT_TRUE(critical_state->latch(source, "Battery low"));
+
+  auto recovered = std::make_shared<sura_safety::CriticalSafetyState>();
+  recovered->configurePersistence(directory, {source});
+  ASSERT_TRUE(recovered->isLatched(source));
+  blackboard->set("critical_safety_state", recovered);
+  auto critical = tree(
+    "<SafetyCriticalError diagnostic=\"Sensors/Battery\" track_incident=\"true\" "
+    "latch_until_reset=\"true\"/>");
+  publish({leaf(source, DiagnosticStatus::OK)});
+  EXPECT_EQ(critical.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(blackboard->get<uint64_t>("safety_incident_generation:" + source), 1u);
+
+  EXPECT_TRUE(recovered->reset(source));
+  auto after_reset = std::make_shared<sura_safety::CriticalSafetyState>();
+  after_reset->configurePersistence(directory, {source});
+  EXPECT_FALSE(after_reset->isLatched(source));
+  std::filesystem::remove_all(directory);
 }
 
 TEST_F(DiagnosticsTest, SafetyErrorAskWaitsAndRearmsAfterClear)
@@ -147,7 +229,7 @@ TEST_F(DiagnosticsTest, SafetyErrorAskWaitsAndRearmsAfterClear)
   publish({leaf("/robot_a/Navigation/FrontObstacle", DiagnosticStatus::ERROR)});
   EXPECT_EQ(ask.tickRoot(), BT::NodeStatus::SUCCESS);
   EXPECT_EQ(blackboard->get<std::string>("mission_control"), "ask");
-  EXPECT_EQ(blackboard->get<std::string>("mission_state"), "awaiting_decision");
+  EXPECT_FALSE(blackboard->getEntry("mission_state"));
   ASSERT_TRUE(state->pending());
 
   state->resolve();
@@ -167,8 +249,8 @@ TEST_F(DiagnosticsTest, SafetyErrorAskAbortStaysLatchedUntilDiagnosticClears)
   EXPECT_EQ(ask.tickRoot(), BT::NodeStatus::SUCCESS);
   state->abort();
   EXPECT_EQ(ask.tickRoot(), BT::NodeStatus::SUCCESS);
-  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "abort");
-  EXPECT_EQ(blackboard->get<std::string>("mission_state"), "aborted");
+  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "failed");
+  EXPECT_FALSE(blackboard->getEntry("mission_state"));
   publish({leaf("/robot_a/Navigation/FrontObstacle", DiagnosticStatus::OK)});
   EXPECT_EQ(ask.tickRoot(), BT::NodeStatus::FAILURE);
   EXPECT_TRUE(state->blocked_sources.empty());
@@ -189,14 +271,143 @@ TEST_F(DiagnosticsTest, HealthyGpsPreventsFalseUnavailableCondition)
   EXPECT_EQ(check.tickRoot(), BT::NodeStatus::FAILURE);
 }
 
+TEST_F(DiagnosticsTest, UnavailableConditionAdvancesIncidentOnlyAfterRecovery)
+{
+  auto check = tree(
+    "<DiagnosticsUnavailableFor diagnostics=\"Sensors/GPS,Sensors/ArucoPose\" "
+    "seconds=\"0.01\" track_incident=\"true\"/>");
+  const std::string key =
+    "safety_incident_generation:/robot_a/Sensors/GPS,Sensors/ArucoPose";
+
+  publish({});
+  EXPECT_EQ(check.tickRoot(), BT::NodeStatus::FAILURE);
+  std::this_thread::sleep_for(20ms);
+  EXPECT_EQ(check.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(blackboard->get<uint64_t>(key), 1u);
+  EXPECT_EQ(check.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(blackboard->get<uint64_t>(key), 1u);
+
+  publish({leaf("/robot_a/Sensors/GPS")});
+  EXPECT_EQ(check.tickRoot(), BT::NodeStatus::FAILURE);
+  publish({});
+  EXPECT_EQ(check.tickRoot(), BT::NodeStatus::FAILURE);
+  std::this_thread::sleep_for(20ms);
+  EXPECT_EQ(check.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(blackboard->get<uint64_t>(key), 2u);
+}
+
 TEST_F(DiagnosticsTest, MissionPolicyUsesConfiguredIdentities)
 {
   auto check = tree("<UpdateMissionControlFromSafety critical_diagnostics=\"Sensors/Battery\" "
     "recoverable_diagnostics=\"Navigation/AreaLimit\" stale_error_diagnostics=\"Sensors/Battery\"/>");
-  publish({leaf("/robot_a/Navigation/AreaLimit", DiagnosticStatus::ERROR)});
+  blackboard->set("mission_control", std::string("idle"));
+  publish({leaf("/robot_a/Sensors/Battery", DiagnosticStatus::OK, "/ROBOTS/ROBOT_A/Sensors/Battery"), leaf("/robot_a/Navigation/AreaLimit", DiagnosticStatus::OK)});
+  check.tickRoot();
+  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "idle");
+  publish({leaf("/robot_a/Sensors/Battery", DiagnosticStatus::OK, "/ROBOTS/ROBOT_A/Sensors/Battery"), leaf("/robot_a/Navigation/AreaLimit", DiagnosticStatus::ERROR)});
   check.tickRoot();
   EXPECT_EQ(blackboard->get<std::string>("mission_control"), "pause");
+  publish({leaf("/robot_a/Sensors/Battery", DiagnosticStatus::OK, "/ROBOTS/ROBOT_A/Sensors/Battery"), leaf("/robot_a/Navigation/AreaLimit", DiagnosticStatus::OK)});
+  check.tickRoot();
+  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "running");
+  blackboard->set("mission_control", std::string("complete"));
+  check.tickRoot();
+  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "complete");
   publish({leaf("/robot_a/Sensors/Battery", DiagnosticStatus::STALE)});
   check.tickRoot();
-  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "abort");
+  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "failed");
+  publish({leaf("/robot_a/Sensors/Battery", DiagnosticStatus::OK)});
+  check.tickRoot();
+  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "failed");
+}
+
+TEST_F(DiagnosticsTest, RecoveryWhileBranchIsNotTickedStartsNewIncident)
+{
+  auto critical = tree("<SafetyCriticalError diagnostic=\"Sensors/IMU\" track_incident=\"true\"/>");
+  const std::string key = "safety_incident_generation:/robot_a/Sensors/IMU";
+  publish({leaf("/robot_a/Sensors/IMU", DiagnosticStatus::ERROR)});
+  critical.tickRoot();
+  EXPECT_EQ(blackboard->get<uint64_t>(key), 1u);
+  publish({leaf("/robot_a/Sensors/IMU", DiagnosticStatus::OK)});
+  publish({leaf("/robot_a/Sensors/IMU", DiagnosticStatus::ERROR)});
+  critical.tickRoot();
+  EXPECT_EQ(blackboard->get<uint64_t>(key), 2u);
+}
+
+TEST_F(DiagnosticsTest, SafetyOkAlwaysSucceeds)
+{
+  auto check = tree("<SafetyOk/>");
+  publish({});
+  EXPECT_EQ(check.tickRoot(), BT::NodeStatus::SUCCESS);
+  publish({leaf("/robot_a/Sensors/IMU", DiagnosticStatus::ERROR)});
+  EXPECT_EQ(check.tickRoot(), BT::NodeStatus::SUCCESS);
+}
+
+TEST_F(DiagnosticsTest, AbsentDiagnosticsUseStaleCase)
+{
+  auto error = tree("<SafetyCriticalError diagnostic=\"Sensors/IMU\" expected_state=\"ERROR\"/>");
+  auto stale = tree("<SafetyCriticalError diagnostic=\"Sensors/IMU\" expected_state=\"STALE\"/>");
+  publish({leaf("/robot_a/Sensors/IMU", DiagnosticStatus::ERROR)});
+  EXPECT_EQ(error.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(stale.tickRoot(), BT::NodeStatus::FAILURE);
+  publish({leaf("/robot_a/Sensors/IMU", DiagnosticStatus::STALE)});
+  EXPECT_EQ(error.tickRoot(), BT::NodeStatus::FAILURE);
+  EXPECT_EQ(stale.tickRoot(), BT::NodeStatus::SUCCESS);
+  publish({});
+  EXPECT_EQ(error.tickRoot(), BT::NodeStatus::FAILURE);
+  EXPECT_EQ(stale.tickRoot(), BT::NodeStatus::SUCCESS);
+}
+
+TEST_F(DiagnosticsTest, MissionPolicyTreatsAbsentAsStaleWhenConfigured)
+{
+  auto policy = tree("<UpdateMissionControlFromSafety critical_diagnostics=\"Sensors/IMU\" "
+    "stale_error_diagnostics=\"Sensors/IMU\"/>");
+  blackboard->set("mission_control", std::string("running"));
+  publish({});
+  policy.tickRoot();
+  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "failed");
+}
+
+TEST_F(DiagnosticsTest, ExactPolicyDistinguishesErrorAndStale)
+{
+  auto check = tree("<UpdateMissionControlFromSafety critical_cases=\"Sensors/IMU|STALE\" "
+    "recoverable_cases=\"Sensors/IMU|ERROR\"/>");
+  blackboard->set("mission_control", std::string("running"));
+  publish({leaf("/robot_a/Sensors/IMU", DiagnosticStatus::ERROR)});
+  check.tickRoot();
+  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "pause");
+  publish({leaf("/robot_a/Sensors/IMU", DiagnosticStatus::OK)});
+  check.tickRoot();
+  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "running");
+  publish({});
+  check.tickRoot();
+  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "failed");
+}
+
+TEST_F(DiagnosticsTest, StateVersionRecordsWarningRecoveryEvenWhenCaseIsNotTicked)
+{
+  publish({leaf("/robot_a/Sensors/IMU", DiagnosticStatus::WARN)});
+  const auto version = monitor->stateVersion("Sensors/IMU");
+  publish({leaf("/robot_a/Sensors/IMU", DiagnosticStatus::WARN)});
+  EXPECT_EQ(monitor->stateVersion("Sensors/IMU"), version);
+  publish({leaf("/robot_a/Sensors/IMU", DiagnosticStatus::OK)});
+  publish({leaf("/robot_a/Sensors/IMU", DiagnosticStatus::WARN)});
+  EXPECT_GT(monitor->stateVersion("Sensors/IMU"), version);
+}
+
+TEST_F(DiagnosticsTest, UnavailableTimerRestartsAfterRecoveryWhileAnotherCaseHasPriority)
+{
+  auto condition = tree("<DiagnosticsUnavailableFor diagnostics=\"Sensors/GPS,Sensors/ArucoPose\" "
+    "seconds=\"0.01\" track_incident=\"true\"/>");
+  publish({});
+  EXPECT_EQ(condition.tickRoot(), BT::NodeStatus::FAILURE);
+  std::this_thread::sleep_for(20ms);
+  EXPECT_EQ(condition.tickRoot(), BT::NodeStatus::SUCCESS);
+  publish({leaf("/robot_a/Sensors/GPS", DiagnosticStatus::OK)});
+  publish({}); // The condition was not ticked during recovery.
+  EXPECT_EQ(condition.tickRoot(), BT::NodeStatus::FAILURE);
+  std::this_thread::sleep_for(20ms);
+  EXPECT_EQ(condition.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(blackboard->get<uint64_t>(
+    "safety_incident_generation:/robot_a/Sensors/GPS,Sensors/ArucoPose"), 2u);
 }

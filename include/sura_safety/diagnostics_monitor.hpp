@@ -33,6 +33,8 @@ public:
   getStatus(const std::string & name) const;
 
   bool isWarn(const std::string & name) const;
+  uint64_t recoveryCount(const std::string & name) const;
+  uint64_t stateVersion(const std::string & name) const;
   bool isErrorOrStale(const std::string & name) const;
 
   std::string getValue(
@@ -62,6 +64,10 @@ private:
   std::map<std::string, Entry> statuses_;
   std::map<std::string, std::string> source_names_;
   std::set<std::string> ambiguous_names_;
+  std::map<std::string, uint64_t> recoveries_;
+  std::set<std::string> healthy_sources_;
+  std::map<std::string, unsigned char> last_levels_;
+  std::map<std::string, uint64_t> state_versions_;
 };
 
 }  // namespace sura_safety

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <cstdint>
 #include <string>
 
 #include "rclcpp/rclcpp.hpp"
@@ -47,8 +48,11 @@ public:
   static const char * main_description();
 
   BT::NodeStatus tick() override;
-};
 
+private:
+  bool incident_active_{false};
+  uint64_t last_recovery_count_{0};
+};
 
 class SafetyErrorAsk : public BT::SyncActionNode, protected LimitsSafetyBase
 {
@@ -89,6 +93,7 @@ public:
 private:
   bool condition_active_{false};
   bool reported_{false};
+  uint64_t last_recovery_count_{0};
   rclcpp::Time condition_start_time_;
 };
 
@@ -117,6 +122,9 @@ public:
   static const char * main_description();
 
   BT::NodeStatus tick() override;
+
+private:
+  bool safety_paused_{false};
 };
 
 }  // namespace sura_safety
