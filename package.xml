@@ -3,7 +3,7 @@
 <package format="3">
   <name>sura_safety</name>
   <version>0.0.0</version>
-  <description>TODO: Package description</description>
+  <description>Safety conditions and behavior tree policy for SURA robots</description>
   <maintainer email="inesperezedo@gmail.com">usuario</maintainer>
   <license>TODO: License declaration</license>
 
