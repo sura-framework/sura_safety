@@ -34,6 +34,7 @@ public:
 
   bool isWarn(const std::string & name) const;
   uint64_t recoveryCount(const std::string & name) const;
+  uint64_t okCount(const std::string & name) const;
   uint64_t stateVersion(const std::string & name) const;
   bool isErrorOrStale(const std::string & name) const;
 
@@ -66,6 +67,8 @@ private:
   std::set<std::string> ambiguous_names_;
   std::map<std::string, uint64_t> recoveries_;
   std::set<std::string> healthy_sources_;
+  std::map<std::string, uint64_t> ok_counts_;
+  std::set<std::string> ok_sources_;
   std::map<std::string, unsigned char> last_levels_;
   std::map<std::string, uint64_t> state_versions_;
 };

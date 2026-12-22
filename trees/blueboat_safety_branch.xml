@@ -1,68 +1,35 @@
 <root>
   <BehaviorTree ID="SafetyBranch">
     <ReactiveFallback name="blueboat_safety_priority">
-      <SafetySequence name="battery_ERROR" once="true">
-        <SafetyCriticalError diagnostic="Sensors/Battery" expected_state="ERROR" />
-        <DeactivateControllers robot_namespace="{robot_namespace}" controllers="all" cooldown_sec="3.0" />
-      </SafetySequence>
-      <SafetySequence name="battery_STALE" once="true">
-        <SafetyCriticalError diagnostic="Sensors/Battery" expected_state="STALE" />
-        <DeactivateControllers robot_namespace="{robot_namespace}" controllers="all" cooldown_sec="3.0" />
-      </SafetySequence>
-      <SafetySequence name="imu_ERROR" once="true">
-        <SafetyCriticalError diagnostic="Sensors/IMU" expected_state="ERROR" />
-        <DeactivateControllers robot_namespace="{robot_namespace}" controllers="all" cooldown_sec="3.0" />
-      </SafetySequence>
-      <SafetySequence name="imu_STALE" once="true">
-        <SafetyCriticalError diagnostic="Sensors/IMU" expected_state="STALE" />
-        <DeactivateControllers robot_namespace="{robot_namespace}" controllers="all" cooldown_sec="3.0" />
-      </SafetySequence>
-      <SafetySequence name="navigation_ERROR" once="true">
-        <SafetyCriticalError diagnostic="Navigation/Frequency" expected_state="ERROR" />
-        <DeactivateControllers robot_namespace="{robot_namespace}" controllers="all" cooldown_sec="3.0" />
-      </SafetySequence>
-      <SafetySequence name="navigation_STALE" once="true">
+      <ReactiveSequence name="navigator_STALE">
         <SafetyCriticalError diagnostic="Navigation/Frequency" expected_state="STALE" />
-        <DeactivateControllers robot_namespace="{robot_namespace}" controllers="all" cooldown_sec="3.0" />
-      </SafetySequence>
-      <SafetySequence name="fastlio_odometry_ERROR" once="true">
-        <SafetyCriticalError diagnostic="Navigation/FastLIO/Odometry" expected_state="ERROR" />
-        <DeactivateControllers robot_namespace="{robot_namespace}" controllers="all" cooldown_sec="3.0" />
-      </SafetySequence>
-      <SafetySequence name="fastlio_odometry_STALE" once="true">
+        <OncePerFault name="navigator_once_per_fault" diagnostic="Navigation/Frequency">
+          <DeactivateControllers name="navigator_deactivate" robot_namespace="{robot_namespace}" controllers="all" />
+        </OncePerFault>
+        <ControllersInterlock name="navigator_interlock" robot_namespace="{robot_namespace}" reason="blueboat_navigator_stale" controllers="body_velocity,position_hold" />
+      </ReactiveSequence>
+      <ReactiveSequence name="fastlio_odometry_jump_ERROR">
+        <SafetyCriticalError diagnostic="Navigation/FastLIO/OdometryJump" expected_state="ERROR" />
+        <OncePerFault name="odometry_jump_once_per_fault" diagnostic="Navigation/FastLIO/OdometryJump">
+          <DeactivateControllers name="odometry_jump_deactivate" robot_namespace="{robot_namespace}" controllers="all" />
+        </OncePerFault>
+        <ControllersInterlock name="odometry_jump_interlock" robot_namespace="{robot_namespace}" reason="blueboat_fastlio_odometry_jump" controllers="body_velocity,position_hold" />
+      </ReactiveSequence>
+      <ReactiveSequence name="fastlio_odometry_STALE">
         <SafetyCriticalError diagnostic="Navigation/FastLIO/Odometry" expected_state="STALE" />
-        <DeactivateControllers robot_namespace="{robot_namespace}" controllers="all" cooldown_sec="3.0" />
-      </SafetySequence>
-      <SafetySequence name="fastlio_effective_points_ERROR" once="true">
-        <SafetyCriticalError diagnostic="Navigation/FastLIO/EffectivePoints" expected_state="ERROR" />
-        <DeactivateControllers robot_namespace="{robot_namespace}" controllers="all" cooldown_sec="3.0" />
-      </SafetySequence>
-      <SafetySequence name="fastlio_effective_points_STALE" once="true">
-        <SafetyCriticalError diagnostic="Navigation/FastLIO/EffectivePoints" expected_state="STALE" />
-        <DeactivateControllers robot_namespace="{robot_namespace}" controllers="all" cooldown_sec="3.0" />
-      </SafetySequence>
-      <SafetySequence name="area_ERROR" once="true">
-        <SafetyCriticalError diagnostic="Navigation/AreaLimit" expected_state="ERROR" />
-        <DeactivateControllers robot_namespace="{robot_namespace}" controllers="all" cooldown_sec="3.0" />
-      </SafetySequence>
-      <SafetySequence name="area_STALE" once="true">
-        <SafetyCriticalError diagnostic="Navigation/AreaLimit" expected_state="STALE" />
-        <DeactivateControllers robot_namespace="{robot_namespace}" controllers="all" cooldown_sec="3.0" />
-      </SafetySequence>
-      <SafetyWarning diagnostic="Sensors/Battery" />
-      <SafetyWarning diagnostic="Navigation/FastLIO/Odometry" />
-      <SafetyWarning diagnostic="Navigation/FastLIO/EffectivePoints" />
-      <SafetyWarning diagnostic="Navigation/AreaLimit" />
-      <SafetyOk />
+        <OncePerFault name="odometry_once_per_fault" diagnostic="Navigation/FastLIO/Odometry">
+          <DeactivateControllers name="odometry_deactivate" robot_namespace="{robot_namespace}" controllers="all" />
+        </OncePerFault>
+        <ControllersInterlock name="odometry_interlock" robot_namespace="{robot_namespace}" reason="blueboat_fastlio_odometry_stale" controllers="body_velocity,position_hold" />
+      </ReactiveSequence>
+      <ReactiveSequence name="fastlio_effective_points_WARN">
+        <SafetyWarning diagnostic="Navigation/FastLIO/EffectivePoints" />
+        <OncePerFault name="effective_points_once_per_fault" diagnostic="Navigation/FastLIO/EffectivePoints">
+          <DeactivateControllers name="effective_points_deactivate" robot_namespace="{robot_namespace}" controllers="all" />
+        </OncePerFault>
+        <ControllersInterlock name="effective_points_interlock" robot_namespace="{robot_namespace}" reason="blueboat_fastlio_effective_points_warning" controllers="body_velocity,position_hold" />
+      </ReactiveSequence>
+      <SafetyOk name="blueboat_safety_OK" diagnostics="Navigation/Frequency,Navigation/FastLIO/OdometryJump,Navigation/FastLIO/EffectivePoints,Navigation/FastLIO/Odometry" />
     </ReactiveFallback>
   </BehaviorTree>
-  <SafetyConfiguration>
-    <DiagnosticControllerInterlock robot_namespace="{robot_namespace}" diagnostic="Sensors/Battery" reason="blueboat_battery" controllers="all" stale_is_error="true" release_only_on_ok="true" />
-    <DiagnosticControllerInterlock robot_namespace="{robot_namespace}" diagnostic="Sensors/IMU" reason="blueboat_imu" controllers="all" stale_is_error="true" release_only_on_ok="true" />
-    <DiagnosticControllerInterlock robot_namespace="{robot_namespace}" diagnostic="Navigation/Frequency" reason="blueboat_navigation" controllers="all" stale_is_error="true" release_only_on_ok="true" />
-    <DiagnosticControllerInterlock robot_namespace="{robot_namespace}" diagnostic="Navigation/FastLIO/Odometry" reason="blueboat_fastlio_odometry" controllers="all" stale_is_error="true" release_only_on_ok="true" />
-    <DiagnosticControllerInterlock robot_namespace="{robot_namespace}" diagnostic="Navigation/FastLIO/EffectivePoints" reason="blueboat_fastlio_effective_points" controllers="all" stale_is_error="true" release_only_on_ok="true" />
-    <DiagnosticControllerInterlock robot_namespace="{robot_namespace}" diagnostic="Navigation/AreaLimit" reason="blueboat_area" controllers="all" stale_is_error="true" release_only_on_ok="true" />
-    <UpdateMissionControlFromSafety critical_cases="Sensors/Battery|ERROR,Sensors/Battery|STALE,Sensors/IMU|ERROR,Sensors/IMU|STALE,Navigation/Frequency|ERROR,Navigation/Frequency|STALE,Navigation/FastLIO/Odometry|ERROR,Navigation/FastLIO/Odometry|STALE,Navigation/FastLIO/EffectivePoints|ERROR,Navigation/FastLIO/EffectivePoints|STALE,Navigation/AreaLimit|ERROR,Navigation/AreaLimit|STALE" />
-  </SafetyConfiguration>
 </root>

@@ -104,6 +104,28 @@ TEST_F(DiagnosticsTest, ReceptionExpiresAndRecovers)
   EXPECT_FALSE(monitor->hasStatus("Sensors/GPS"));
 }
 
+TEST_F(DiagnosticsTest, OkCountRearmsAfterTimeoutAndOnlyAfterOk)
+{
+  const auto source = "/robot_a/Sensors/GPS";
+  publish({leaf(source, DiagnosticStatus::OK)});
+  const auto initial = monitor->okCount("Sensors/GPS");
+  EXPECT_EQ(initial, 1u);
+  publish({leaf(source, DiagnosticStatus::OK)});
+  EXPECT_EQ(monitor->okCount("Sensors/GPS"), initial);
+
+  std::this_thread::sleep_for(180ms);
+  ASSERT_TRUE(monitor->isErrorOrStale("Sensors/GPS"));
+  publish({leaf(source, DiagnosticStatus::OK)});
+  EXPECT_EQ(monitor->okCount("Sensors/GPS"), initial + 1);
+
+  publish({leaf(source, DiagnosticStatus::WARN)});
+  publish({leaf(source, DiagnosticStatus::ERROR)});
+  publish({leaf(source, DiagnosticStatus::WARN)});
+  EXPECT_EQ(monitor->okCount("Sensors/GPS"), initial + 1);
+  publish({leaf(source, DiagnosticStatus::OK)});
+  EXPECT_EQ(monitor->okCount("Sensors/GPS"), initial + 2);
+}
+
 TEST_F(DiagnosticsTest, ConditionsUseExplicitIdentityAndStalePolicy)
 {
   auto check = tree("<SafetyError name=\"arbitrary_label\" diagnostic=\"Navigation/DepthLimit\"/>");
@@ -112,16 +134,32 @@ TEST_F(DiagnosticsTest, ConditionsUseExplicitIdentityAndStalePolicy)
   EXPECT_EQ(blackboard->get<std::string>("mission_control"), "pause");
   publish({leaf("/robot_a/Navigation/DepthLimit", DiagnosticStatus::STALE)});
   EXPECT_EQ(check.tickRoot(), BT::NodeStatus::FAILURE);
-  auto critical = tree("<SafetyCriticalError diagnostic=\"Sensors/IMU\" stale_is_error=\"true\"/>");
+  auto critical = tree("<SafetyCriticalError diagnostic=\"Sensors/IMU\" expected_state=\"ERROR_OR_STALE\"/>");
   publish({leaf("/robot_a/Sensors/IMU", DiagnosticStatus::STALE)});
   EXPECT_EQ(critical.tickRoot(), BT::NodeStatus::SUCCESS);
   EXPECT_EQ(blackboard->get<std::string>("mission_control"), "failed");
 }
 
+TEST_F(DiagnosticsTest, SafetyWarningMatchesOnlyWarn)
+{
+  auto warning = tree("<SafetyWarning diagnostic=\"Navigation/FastLIO/EffectivePoints\"/>");
+  const auto source = "/robot_a/Navigation/FastLIO/EffectivePoints";
+  publish({leaf(source, DiagnosticStatus::WARN)});
+  EXPECT_EQ(warning.tickRoot(), BT::NodeStatus::SUCCESS);
+  for (const auto level : {DiagnosticStatus::OK, DiagnosticStatus::ERROR,
+      DiagnosticStatus::STALE})
+  {
+    publish({leaf(source, level)});
+    EXPECT_EQ(warning.tickRoot(), BT::NodeStatus::FAILURE);
+  }
+  publish({});
+  EXPECT_EQ(warning.tickRoot(), BT::NodeStatus::FAILURE);
+}
+
 TEST_F(DiagnosticsTest, CriticalNavigationFailureHasAnExplanation)
 {
   auto critical = tree(
-    "<SafetyCriticalError diagnostic=\"Navigation/Frequency\" stale_is_error=\"true\"/>");
+    "<SafetyCriticalError diagnostic=\"Navigation/Frequency\" expected_state=\"ERROR_OR_STALE\"/>");
   publish({leaf("/robot_a/Navigation/Frequency", DiagnosticStatus::STALE)});
   EXPECT_EQ(critical.tickRoot(), BT::NodeStatus::SUCCESS);
   const auto incident = critical_state->first();
@@ -145,7 +183,7 @@ TEST_F(DiagnosticsTest, CriticalNavigationFailureHasAnExplanation)
 TEST_F(DiagnosticsTest, BatteryFaultStaysLatchedUntilManualReset)
 {
   auto critical = tree(
-    "<SafetyCriticalError diagnostic=\"Sensors/Battery\" stale_is_error=\"true\" "
+    "<SafetyCriticalError diagnostic=\"Sensors/Battery\" expected_state=\"ERROR_OR_STALE\" "
     "track_incident=\"true\" latch_until_reset=\"true\"/>");
   const std::string key = "safety_incident_generation:/robot_a/Sensors/Battery";
   const std::string source = "/robot_a/Sensors/Battery";
@@ -296,6 +334,42 @@ TEST_F(DiagnosticsTest, UnavailableConditionAdvancesIncidentOnlyAfterRecovery)
   EXPECT_EQ(blackboard->get<uint64_t>(key), 2u);
 }
 
+TEST_F(DiagnosticsTest, BlueBoatSafetyLeavesRestoreFleetStateOnlyAfterCriticalFaultClears)
+{
+  auto critical = tree("<SafetyCriticalError diagnostic=\"Navigation/Frequency\" expected_state=\"STALE\"/>");
+  auto warning = tree("<SafetyWarning diagnostic=\"Navigation/Frequency\"/>");
+  auto ok = tree("<SafetyOk diagnostics=\"Navigation/Frequency\"/>");
+  blackboard->set("fleet_safety_branch", true);
+  blackboard->set("mission_control", std::string("running"));
+
+  publish({leaf("/robot_a/Navigation/Frequency", DiagnosticStatus::STALE)});
+  EXPECT_EQ(critical.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "failed");
+  EXPECT_EQ(ok.tickRoot(), BT::NodeStatus::FAILURE);
+  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "failed");
+
+  publish({leaf("/robot_a/Navigation/Frequency", DiagnosticStatus::WARN)});
+  EXPECT_EQ(critical.tickRoot(), BT::NodeStatus::FAILURE);
+  EXPECT_EQ(warning.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "running");
+
+  publish({leaf("/robot_a/Navigation/Frequency", DiagnosticStatus::STALE)});
+  EXPECT_EQ(critical.tickRoot(), BT::NodeStatus::SUCCESS);
+  publish({leaf("/robot_a/Navigation/Frequency", DiagnosticStatus::OK)});
+  EXPECT_EQ(critical.tickRoot(), BT::NodeStatus::FAILURE);
+  EXPECT_EQ(ok.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "running");
+
+  blackboard->set("fleet_safety_branch", false);
+  blackboard->set("mission_control", std::string("failed"));
+  publish({leaf("/robot_a/Navigation/Frequency", DiagnosticStatus::WARN)});
+  EXPECT_EQ(warning.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "failed");
+  publish({leaf("/robot_a/Navigation/Frequency", DiagnosticStatus::OK)});
+  EXPECT_EQ(ok.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(blackboard->get<std::string>("mission_control"), "failed");
+}
+
 TEST_F(DiagnosticsTest, MissionPolicyUsesConfiguredIdentities)
 {
   auto check = tree("<UpdateMissionControlFromSafety critical_diagnostics=\"Sensors/Battery\" "
@@ -340,6 +414,34 @@ TEST_F(DiagnosticsTest, SafetyOkAlwaysSucceeds)
   publish({});
   EXPECT_EQ(check.tickRoot(), BT::NodeStatus::SUCCESS);
   publish({leaf("/robot_a/Sensors/IMU", DiagnosticStatus::ERROR)});
+  EXPECT_EQ(check.tickRoot(), BT::NodeStatus::SUCCESS);
+}
+
+TEST_F(DiagnosticsTest, SafetyOkRequiresAllConfiguredDiagnosticsToBeOk)
+{
+  auto check = tree(
+    "<SafetyOk diagnostics=\"Navigation/Frequency,Navigation/OdometryJump,"
+    "Navigation/EffectivePoints\"/>");
+  const auto sample = [&](const std::string & name, unsigned char level = DiagnosticStatus::OK) {
+      return leaf("/robot_a/" + name, level, "/ROBOTS/ROBOT_A/" + name);
+    };
+  const auto frequency = sample("Navigation/Frequency");
+  const auto jump = sample("Navigation/OdometryJump");
+  const auto points = sample("Navigation/EffectivePoints");
+
+  publish({frequency, jump, points});
+  EXPECT_EQ(check.tickRoot(), BT::NodeStatus::SUCCESS);
+
+  publish({frequency, jump, sample("Navigation/EffectivePoints", DiagnosticStatus::WARN)});
+  EXPECT_EQ(check.tickRoot(), BT::NodeStatus::FAILURE);
+
+  publish({frequency, sample("Navigation/OdometryJump", DiagnosticStatus::ERROR), points});
+  EXPECT_EQ(check.tickRoot(), BT::NodeStatus::FAILURE);
+
+  publish({jump, points});
+  EXPECT_EQ(check.tickRoot(), BT::NodeStatus::FAILURE);
+
+  publish({frequency, jump, points});
   EXPECT_EQ(check.tickRoot(), BT::NodeStatus::SUCCESS);
 }
 

@@ -5,15 +5,23 @@
         <SafetyCriticalError diagnostic="Sensors/LeakSensors" track_incident="true" expected_state="ERROR" />
         <DeactivateControllers robot_namespace="{robot_namespace}" controllers="all" cooldown_sec="3.0" incident_diagnostic="Sensors/LeakSensors" once="true" />
       </SafetySequence>
-      <SafetySequence name="battery_safety_ERROR" once="true">
+      <SafetySequence name="battery_safety_ERROR">
         <SafetyCriticalError diagnostic="Sensors/Battery" expected_state="ERROR" />
-        <SurfaceAction robot_namespace="{robot_namespace}" target_depth="0.0" depth_tolerance="0.20" timeout="30.0" surface_force_z="-40.0" />
-        <DeactivateSystem robot_namespace="{robot_namespace}" system="thrusters" cooldown_sec="3.0" />
+        <OncePerFault name="battery_error_surface_once_per_fault" diagnostic="Sensors/Battery">
+          <SurfaceAction robot_namespace="{robot_namespace}" target_depth="0.0" depth_tolerance="0.20" timeout="30.0" surface_force_z="-40.0" />
+        </OncePerFault>
+        <OncePerFault name="battery_error_deactivate_once_per_fault" diagnostic="Sensors/Battery">
+          <DeactivateSystem robot_namespace="{robot_namespace}" system="thrusters" cooldown_sec="3.0" />
+        </OncePerFault>
       </SafetySequence>
-      <SafetySequence name="battery_safety_STALE" once="true">
+      <SafetySequence name="battery_safety_STALE">
         <SafetyCriticalError diagnostic="Sensors/Battery" expected_state="STALE" />
-        <SurfaceAction robot_namespace="{robot_namespace}" target_depth="0.0" depth_tolerance="0.20" timeout="30.0" surface_force_z="-40.0" />
-        <DeactivateSystem robot_namespace="{robot_namespace}" system="thrusters" cooldown_sec="3.0" />
+        <OncePerFault name="battery_stale_surface_once_per_fault" diagnostic="Sensors/Battery">
+          <SurfaceAction robot_namespace="{robot_namespace}" target_depth="0.0" depth_tolerance="0.20" timeout="30.0" surface_force_z="-40.0" />
+        </OncePerFault>
+        <OncePerFault name="battery_stale_deactivate_once_per_fault" diagnostic="Sensors/Battery">
+          <DeactivateSystem robot_namespace="{robot_namespace}" system="thrusters" cooldown_sec="3.0" />
+        </OncePerFault>
       </SafetySequence>
       <SafetySequence name="imu_safety_ERROR">
         <SafetyCriticalError diagnostic="Sensors/IMU" track_incident="true" expected_state="ERROR" />
@@ -58,7 +66,7 @@
     </ReactiveFallback>
   </BehaviorTree>
   <SafetyConfiguration>
-    <DiagnosticControllerInterlock robot_namespace="{robot_namespace}" diagnostic="Sensors/LeakSensors" reason="leak" controllers="all" stale_is_error="false" release_only_on_ok="true" />
+    <DiagnosticControllerInterlock robot_namespace="{robot_namespace}" diagnostic="Sensors/LeakSensors" reason="leak" controllers="all" expected_state="ERROR" release_only_on_ok="true" />
     <DiagnosticControllerInterlock robot_namespace="{robot_namespace}" diagnostic="Navigation/Frequency" reason="localization_stale" controllers="body_velocity,position_hold,stabilize,depth_hold" />
     <DiagnosticControllerInterlock robot_namespace="{robot_namespace}" diagnostic="Sensors/IMU" reason="imu_stale" controllers="body_velocity,position_hold,stabilize,depth_hold" />
     <UpdateMissionControlFromSafety critical_diagnostics="Sensors/LeakSensors,Sensors/Battery,Navigation/Frequency,Sensors/IMU" recoverable_diagnostics="Navigation/DepthLimit,Navigation/AltitudeLimit,Navigation/AreaLimit" stale_error_diagnostics="Sensors/Battery,Navigation/Frequency,Sensors/IMU" />

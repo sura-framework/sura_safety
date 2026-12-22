@@ -13,6 +13,6 @@
     </ReactiveFallback>
   </BehaviorTree>
   <SafetyConfiguration>
-    <UpdateMissionControlFromSafety critical_diagnostics="" recoverable_diagnostics="Navigation/AreaLimit" stale_error_diagnostics="" />
+    <UpdateMissionControlFromSafety recoverable_diagnostics="Navigation/AreaLimit" />
   </SafetyConfiguration>
 </root>

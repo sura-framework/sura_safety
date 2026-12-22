@@ -55,12 +55,23 @@ void DiagnosticsMonitor::diagnosticsCallback(
 {
   std::lock_guard<std::mutex> lock(mutex_);
 
+  const auto received = std::chrono::steady_clock::now();
+  std::set<std::string> expired_ok;
+  for (const auto & entry : statuses_) {
+    if (entry.second.status.level == diagnostic_msgs::msg::DiagnosticStatus::OK &&
+      std::chrono::duration<double>(received - entry.second.received).count() > timeout_seconds_)
+    {
+      expired_ok.insert(entry.first);
+    }
+  }
+  for (const auto & alias : source_names_) {
+    if (expired_ok.count(alias.second)) {expired_ok.insert(alias.first);}
+  }
   // /diagnostics_agg is a complete snapshot. Removed or renamed entries must
   // not survive the next snapshot, nor leave stale aliases behind.
   statuses_.clear();
   source_names_.clear();
   ambiguous_names_.clear();
-  const auto received = std::chrono::steady_clock::now();
   for (const auto & status : msg->status)
   {
     const auto published_name = canonicalName(status.name);
@@ -97,6 +108,21 @@ void DiagnosticsMonitor::diagnosticsCallback(
     if (!healthy_sources_.count(source)) {++recoveries_[source];}
   }
   healthy_sources_ = std::move(healthy);
+  std::set<std::string> ok;
+  for (const auto & entry : statuses_) {
+    if (!ambiguous_names_.count(entry.first) &&
+      entry.second.status.level == diagnostic_msgs::msg::DiagnosticStatus::OK)
+    {
+      ok.insert(entry.first);
+    }
+  }
+  for (const auto & alias : source_names_) {
+    if (ok.count(alias.second)) {ok.insert(alias.first);}
+  }
+  for (const auto & source : ok) {
+    if (!ok_sources_.count(source) || expired_ok.count(source)) {++ok_counts_[source];}
+  }
+  ok_sources_ = std::move(ok);
   std::map<std::string, unsigned char> levels;
   for (const auto & entry : statuses_) {
     if (!ambiguous_names_.count(entry.first)) {levels[entry.first] = entry.second.status.level;}
@@ -127,6 +153,13 @@ uint64_t DiagnosticsMonitor::recoveryCount(const std::string & name) const
   std::lock_guard<std::mutex> lock(mutex_);
   const auto it = recoveries_.find(resolveName(name));
   return it == recoveries_.end() ? 0 : it->second;
+}
+
+uint64_t DiagnosticsMonitor::okCount(const std::string & name) const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  const auto it = ok_counts_.find(resolveName(name));
+  return it == ok_counts_.end() ? 0 : it->second;
 }
 
 bool DiagnosticsMonitor::hasStatus(const std::string & name) const

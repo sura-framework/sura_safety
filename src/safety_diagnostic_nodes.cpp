@@ -143,8 +143,8 @@ BT::PortsList diagnosticPorts()
 {
   return {
     BT::InputPort<std::string>("diagnostic", "Source identity, relative to the robot or absolute."),
-    BT::InputPort<bool>("stale_is_error", false, "Treat a STALE diagnostic as an error."),
-    BT::InputPort<std::string>("expected_state", "", "Exact state: ERROR or STALE (including absent diagnostics); empty uses the legacy policy.")
+    BT::InputPort<std::string>("expected_state", "ERROR",
+      "Diagnostic level: ERROR, STALE (including absent), or ERROR_OR_STALE.")
   };
 }
 
@@ -170,16 +170,17 @@ bool matchesErrorCase(
   const std::optional<diagnostic_msgs::msg::DiagnosticStatus> & status)
 {
   const auto configured_state = node.getInput<std::string>("expected_state");
-  const auto expected = configured_state ? configured_state.value() : std::string{};
+  const auto expected = configured_state ? configured_state.value() : std::string{"ERROR"};
   if (expected == "ERROR") {
     return status && status->level == diagnostic_msgs::msg::DiagnosticStatus::ERROR;
   }
   if (expected == "STALE") {
     return !status || status->level == diagnostic_msgs::msg::DiagnosticStatus::STALE;
   }
-  if (!expected.empty()) {throw BT::RuntimeError("Unknown expected_state: ", expected);}
-  const bool stale_is_error = node.getInput<bool>("stale_is_error").value();
-  return status ? statusIsError(*status, stale_is_error) : stale_is_error;
+  if (expected == "ERROR_OR_STALE") {
+    return !status || statusIsError(*status, true);
+  }
+  throw BT::RuntimeError("Unknown expected_state: ", expected);
 }
 
 bool isSensorUnavailable(
@@ -194,6 +195,15 @@ bool isSensorUnavailable(
 
   return status->level == diagnostic_msgs::msg::DiagnosticStatus::ERROR ||
          status->level == diagnostic_msgs::msg::DiagnosticStatus::STALE;
+}
+
+void restoreFleetMissionControl(const BT::NodeConfiguration & config)
+{
+  bool fleet_safety_branch = false;
+  config.blackboard->get("fleet_safety_branch", fleet_safety_branch);
+  if (fleet_safety_branch) {
+    config.blackboard->set("mission_control", std::string{"running"});
+  }
 }
 
 BT::NodeStatus safetyWarningTick(
@@ -217,6 +227,7 @@ BT::NodeStatus safetyWarningTick(
       name.c_str(),
       value_summary.c_str());
 
+    restoreFleetMissionControl(config);
     return BT::NodeStatus::SUCCESS;
   }
 
@@ -462,7 +473,8 @@ SafetyWarning::SafetyWarning(
 
 BT::PortsList SafetyWarning::providedPorts()
 {
-  return diagnosticPorts();
+  return {BT::InputPort<std::string>(
+    "diagnostic", "Source identity, relative to the robot or absolute.")};
 }
 
 const char * SafetyWarning::main_description()
@@ -617,16 +629,31 @@ SafetyOk::SafetyOk(
 
 BT::PortsList SafetyOk::providedPorts()
 {
-  return {};
+  return {
+    BT::InputPort<std::string>("diagnostics", "",
+      "Comma-separated diagnostics that must all report OK.")
+  };
 }
 
 const char * SafetyOk::main_description()
 {
-  return "Returns SUCCESS without checking diagnostics.";
+  return "Returns SUCCESS when all configured diagnostics report OK.";
 }
 
 BT::NodeStatus SafetyOk::tick()
 {
+  const auto diagnostics = getInput<std::string>("diagnostics");
+  if (diagnostics && !diagnostics.value().empty()) {
+    const auto monitor = config().blackboard->get<std::shared_ptr<DiagnosticsMonitor>>(
+      "diagnostics_monitor");
+    for (const auto & diagnostic : splitCommaList(diagnostics.value())) {
+      const auto status = monitor->getStatus(diagnostic);
+      if (!status || status->level != diagnostic_msgs::msg::DiagnosticStatus::OK) {
+        return BT::NodeStatus::FAILURE;
+      }
+    }
+  }
+  restoreFleetMissionControl(config());
   return BT::NodeStatus::SUCCESS;
 }
 
