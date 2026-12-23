@@ -73,7 +73,7 @@ must be agreed before claiming that absent diagnostics prevent mission execution
 
 ## Validation
 
-The gtests exercise source identity lookup across display-root changes, isolation
+The tests are in the `testing` branch of `sura_safety` and `sura_bt`. They exercise source identity lookup across display-root changes, isolation
 between robots, ambiguous identities, snapshot removal, reception expiry and
 recovery, explicit condition inputs, configured STALE policy, and GPS availability.
 `sura_bt` also tests area recovery through the shared monitor.

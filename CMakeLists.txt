@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.8)
 project(sura_safety)
 
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
@@ -60,12 +64,5 @@ ament_export_dependencies(
   diagnostic_msgs
   behaviortree_cpp_v3
 )
-
-if(BUILD_TESTING)
-  find_package(ament_cmake_gtest REQUIRED)
-  ament_add_gtest(test_diagnostics test/test_diagnostics.cpp)
-  target_link_libraries(test_diagnostics ${PROJECT_NAME})
-  ament_target_dependencies(test_diagnostics rclcpp diagnostic_msgs behaviortree_cpp_v3)
-endif()
 
 ament_package()
